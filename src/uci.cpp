@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -284,12 +285,24 @@ int main(int argc, char *argv[]) {
     int node_limit = atoi(argv[3]);
     std::string outputfile(argv[4]);
 
-    // Datagen never receives setoption; pin its PUCT constant here (matches
-    // tested best c=1.0 rather than the 2.0 gameplay-option default).
-    cpuct_value = 1.0f;
+    // Datagen never receives setoption; pin its PUCT constant here.
+    // Reverted to 2.0 (the value every position in the existing dataset was
+    // generated at). c=1.0 was adopted from a gameplay ladder, where it plays
+    // ~160 Elo stronger than c=2.0 — but datagen is judged on target quality,
+    // not on strength, and c=1.0 measured 14% lower policy-target entropy
+    // (1.017 vs 1.178 nats, 3.24 vs 3.85 effective moves at 300 nodes/move).
+    // Sharper visit targets also sharpen the temperature move sampling, which
+    // costs opening diversity. Re-tune only against a data-quality measurement.
+    cpuct_value = 2.0f;
+
+    const char *dg_gumbel_env = std::getenv("SZ0_DATAGEN_GUMBEL");
+    bool use_gumbel = (dg_gumbel_env && dg_gumbel_env[0] == '1');
 
     std::cout << "Starting Data Generation Engine...\n";
     std::cout << "Using weights file: " << default_weights << "\n";
+    std::cout << "Selection: "
+              << (use_gumbel ? "Gumbel (deterministic)" : "PUCT (c=2.0)")
+              << " + contempt (nscl=" << contempt_nscl << ")\n";
     std::cout << "Nodes/Move: " << node_limit << "\n";
     std::cout << "Position target: " << num_positions << "\n";
     std::cout << "Data Output: " << outputfile << ".data\n";
@@ -297,7 +310,7 @@ int main(int argc, char *argv[]) {
     try {
       NNEvaluator nn(default_weights.c_str(), datagenbatchsize);
       generate_batched_selfplay_games(nn, outputfile, node_limit,
-                                      num_positions);
+                                      num_positions, use_gumbel);
     } catch (const Ort::Exception &e) {
       std::cerr << "Error loading network " << default_weights << " at batch "
                 << datagenbatchsize << ": " << e.what() << "\n";

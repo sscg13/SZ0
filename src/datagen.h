@@ -49,4 +49,5 @@ struct DatagenGame {
 
 void generate_batched_selfplay_games(NNEvaluator &nn,
                                      const std::string &output_prefix,
-                                     U64 nodecount, int total_positions);
+                                     U64 nodecount, int total_positions,
+                                     bool use_gumbel = false);

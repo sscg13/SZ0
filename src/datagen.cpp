@@ -131,7 +131,7 @@ static U32 sample_frozen_child(const TreeArena &arena, U32 node_idx,
   return node.first_child_idx + node.num_children - 1;
 }
 
-bool select(DatagenGame &game, std::mt19937 &rng) {
+bool select(DatagenGame &game, std::mt19937 &rng, bool use_gumbel) {
   game.search_path.clear();
   game.leaf_pos = game.root_pos;
   U32 current_idx = 0;
@@ -149,6 +149,8 @@ bool select(DatagenGame &game, std::mt19937 &rng) {
         game.arena.nodes[current_idx].visits.load(std::memory_order_relaxed) >
             contempt_nscl) {
       best_child_idx = sample_frozen_child(game.arena, current_idx, rng);
+    } else if (use_gumbel) {
+      best_child_idx = select_best_gumbel(game.arena, current_idx);
     } else {
       best_child_idx = select_best_puct(game.arena, current_idx);
     }
@@ -226,6 +228,7 @@ void expand(DatagenGame &game, const float *policy, const float *value_logits,
       game.arena.nodes[child_idx].value_sum = 0.0f;
       game.arena.nodes[child_idx].first_child_idx = -1;
       game.arena.nodes[child_idx].num_children = 0;
+      game.arena.nodes[child_idx].virtual_visits.store(0, std::memory_order_relaxed);
       game.arena.nodes[child_idx].frozen_visits.store(0, std::memory_order_relaxed);
     }
 
@@ -238,7 +241,8 @@ void expand(DatagenGame &game, const float *policy, const float *value_logits,
 
 void generate_batched_selfplay_games(NNEvaluator &nn,
                                      const std::string &output_prefix,
-                                     U64 nodecount, int total_positions) {
+                                     U64 nodecount, int total_positions,
+                                     bool use_gumbel) {
   std::string filename = output_prefix + ".data";
   std::ofstream out(filename, std::ios::binary | std::ios::app);
   if (!out.is_open()) {
@@ -631,7 +635,7 @@ void generate_batched_selfplay_games(NNEvaluator &nn,
         //
         // Bounded: the only false return increments rollouts_completed.
         while (g.rollouts_completed < nodecount) {
-          if (select(g, rng)) {
+          if (select(g, rng, use_gumbel)) {
             pool.needs_nn[i] = 1;
 
             // Lock-free atomic reservation for this board's slot in the batch

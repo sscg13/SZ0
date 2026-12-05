@@ -229,9 +229,11 @@ void search_position(NNEvaluator &nn, TreeArena &arena,
   leaf_collisions.store(0, std::memory_order_relaxed);
   arena.clear();
 
-  // The interaction between particle selection and search-contempt Thompson
-  // Sampling is unexplored; contempt takes precedence for now.
-  if (contempt_nscl > 0) {
+  // Sampled particle MCTS (eta > 0) produces fractional importance-weighted
+  // visits, which breaks search-contempt's integral nscl freeze threshold and
+  // U8 frozen_visits. Deterministic Gumbel (eta < 0) keeps unit weights and
+  // composes cleanly with search contempt.
+  if (contempt_nscl > 0 && particle_eta > 0.0f) {
     particle_eta = 0.0f;
   }
 

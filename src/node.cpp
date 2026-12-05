@@ -61,21 +61,12 @@ U32 select_best_puct(const TreeArena &arena, U32 node_idx) {
   return best_idx;
 }
 
-// Particle-MCTS selection (arXiv:2605.08982). The target "improved policy"
-// is the Gumbel MuZero form pi(a) ∝ exp(log prior(a) + sigma(q(a))) with
-// sigma(q) = c_scale * (c_visit + max_child_visits) * q, so it sharpens as
-// the node accumulates visits. The particle samples from the flattened
-// proposal pi_hat ∝ pi^(1/eta) and multiplies the importance ratio
-// pi(a)/pi_hat(a) onto its weight.
-//
-// eta < 0 selects deterministically with the Gumbel MuZero non-root rule:
-// argmax_a pi(a) - N(a) / (1 + sum_b N(b)), which makes the visit
-// distribution track the improved policy pi without any sampling or weight
-// updates. (Plain argmax of the logits degenerates into a single-line
-// best-first search and tested ~400 Elo weaker.)
-static U32 sample_particle_child(const TreeArena &arena, U32 node_idx,
-                                 float eta, float &weight) {
-  thread_local std::mt19937 rng(std::random_device{}());
+// Compute Gumbel MuZero improved-policy logits:
+//   logit(a) = log(prior(a) + 1e-9) + c_scale * (c_visit + max_child_visits) * q(a)
+// with c_visit = 50 and c_scale = 0.5 (halved from 1.0 because q spans [-1, 1]).
+// Returns max_logit for numerical stability.
+static float compute_gumbel_logits(const TreeArena &arena, U32 node_idx,
+                                   float logits[maxmoves]) {
   const Node &parent = arena.nodes[node_idx];
   const int n = parent.num_children;
 
@@ -96,7 +87,6 @@ static U32 sample_particle_child(const TreeArena &arena, U32 node_idx,
   const float c_scale = 0.5f;
   float beta = c_scale * (c_visit + max_child_visits);
 
-  float logits[maxmoves];
   float max_logit = -std::numeric_limits<float>::infinity();
   for (int i = 0; i < n; ++i) {
     const Node &child = arena.nodes[parent.first_child_idx + i];
@@ -105,37 +95,67 @@ static U32 sample_particle_child(const TreeArena &arena, U32 node_idx,
     logits[i] = std::log(child.prior + 1e-9f) + beta * q;
     max_logit = std::max(max_logit, logits[i]);
   }
+  return max_logit;
+}
 
-  if (eta < 0.0f) {
-    float sum_exp = 0.0f;
-    for (int i = 0; i < n; ++i)
-      sum_exp += std::exp(logits[i] - max_logit);
+// Deterministic Gumbel MuZero non-root selection:
+//   argmax_a [ pi(a) - N_eff(a) / (1 + sum_b N_eff(b)) ]
+// Drives the empirical visit distribution to match the improved policy pi
+// without sampling or importance weights, so visit counts stay integral and
+// compose cleanly with search contempt. (Plain argmax of the logits degenerates
+// into a single-line best-first search and tested ~400 Elo weaker.)
+U32 select_best_gumbel(const TreeArena &arena, U32 node_idx) {
+  const Node &parent = arena.nodes[node_idx];
+  const int n = parent.num_children;
 
-    // In-flight rollouts (virtual visits) count as visits so that
-    // concurrent selects spread deterministically across the improved
-    // policy instead of piling onto the same pending leaf. Single-threaded
-    // behavior is unchanged: virtual visits are zero there.
-    float counts[maxmoves];
-    float total_counts = 0.0f;
-    for (int i = 0; i < n; ++i) {
-      const Node &child = arena.nodes[parent.first_child_idx + i];
-      counts[i] = child.visits.load(std::memory_order_relaxed) +
-                  child.virtual_visits.load(std::memory_order_relaxed);
-      total_counts += counts[i];
-    }
+  float logits[maxmoves];
+  float max_logit = compute_gumbel_logits(arena, node_idx, logits);
 
-    int best = 0;
-    float best_score = -std::numeric_limits<float>::infinity();
-    for (int i = 0; i < n; ++i) {
-      float pi = std::exp(logits[i] - max_logit) / sum_exp;
-      float score = pi - counts[i] / (1.0f + total_counts);
-      if (score > best_score) {
-        best_score = score;
-        best = i;
-      }
-    }
-    return parent.first_child_idx + best;
+  float sum_exp = 0.0f;
+  for (int i = 0; i < n; ++i)
+    sum_exp += std::exp(logits[i] - max_logit);
+
+  // In-flight rollouts (virtual visits) count as visits so that concurrent
+  // selects spread deterministically across the improved policy instead of
+  // piling onto the same pending leaf. Single-threaded behavior is unchanged:
+  // virtual visits are zero there.
+  float counts[maxmoves];
+  float total_counts = 0.0f;
+  for (int i = 0; i < n; ++i) {
+    const Node &child = arena.nodes[parent.first_child_idx + i];
+    counts[i] = child.visits.load(std::memory_order_relaxed) +
+                child.virtual_visits.load(std::memory_order_relaxed);
+    total_counts += counts[i];
   }
+
+  int best = 0;
+  float best_score = -std::numeric_limits<float>::infinity();
+  for (int i = 0; i < n; ++i) {
+    float pi = std::exp(logits[i] - max_logit) / sum_exp;
+    float score = pi - counts[i] / (1.0f + total_counts);
+    if (score > best_score) {
+      best_score = score;
+      best = i;
+    }
+  }
+  return parent.first_child_idx + best;
+}
+
+// Particle-MCTS selection (arXiv:2605.08982). Samples from the flattened
+// proposal pi_hat ∝ pi^(1/eta) of the Gumbel MuZero improved policy pi and
+// multiplies the importance ratio pi(a)/pi_hat(a) onto the rollout weight.
+static U32 sample_particle_child(const TreeArena &arena, U32 node_idx,
+                                 float eta, float &weight) {
+  if (eta < 0.0f) {
+    return select_best_gumbel(arena, node_idx);
+  }
+
+  thread_local std::mt19937 rng(std::random_device{}());
+  const Node &parent = arena.nodes[node_idx];
+  const int n = parent.num_children;
+
+  float logits[maxmoves];
+  float max_logit = compute_gumbel_logits(arena, node_idx, logits);
 
   float inv_eta = 1.0f / eta;
   float sum_target = 0.0f;
@@ -160,9 +180,13 @@ static U32 sample_particle_child(const TreeArena &arena, U32 node_idx,
 
   // pi(a)/pi_hat(a) in log space; clamp the cumulative weight so one
   // unlucky trajectory cannot dominate or vanish from the statistics.
-  float log_ratio = logits[chosen] * (1.0f - inv_eta) -
-                    std::log(sum_target) + std::log(sum_proposal);
-  weight = std::clamp(weight * std::exp(log_ratio), 0.0625f, 16.0f);
+  // Skip when eta == 1 (pi_hat == pi, ratio == 1) so the collision tiebreaker
+  // for deterministic Gumbel keeps bit-exact unit weights.
+  if (eta != 1.0f) {
+    float log_ratio = logits[chosen] * (1.0f - inv_eta) -
+                      std::log(sum_target) + std::log(sum_proposal);
+    weight = std::clamp(weight * std::exp(log_ratio), 0.0625f, 16.0f);
+  }
 
   return parent.first_child_idx + chosen;
 }
@@ -254,13 +278,15 @@ int mcts_rollout(NNEvaluator &nn, TreeArena &arena, const Position &root_pos,
   // SELECTION
   while (arena.nodes[current_idx].num_children > 0) {
     U32 best_child_idx;
-    if (particle_eta != 0.0f) {
+    if (nscl > 0 && depth % 2 == 1 &&
+        arena.nodes[current_idx].visits.load(std::memory_order_relaxed) >
+            nscl) {
+      best_child_idx = sample_frozen_child(arena, current_idx);
+    } else if (particle_eta < 0.0f) {
+      best_child_idx = select_best_gumbel(arena, current_idx);
+    } else if (particle_eta > 0.0f) {
       best_child_idx =
           sample_particle_child(arena, current_idx, particle_eta, weight);
-    } else if (nscl > 0 && depth % 2 == 1 &&
-               arena.nodes[current_idx].visits.load(
-                   std::memory_order_relaxed) > nscl) {
-      best_child_idx = sample_frozen_child(arena, current_idx);
     } else {
       best_child_idx = select_best_puct(arena, current_idx);
     }
@@ -361,8 +387,9 @@ void mcts_backprop(TreeArena &arena, const std::vector<U32> &path, float value,
         arena.nodes[idx].visits.fetch_add(weight, std::memory_order_relaxed);
     arena.nodes[idx].value_sum.fetch_add(weight * value,
                                          std::memory_order_relaxed);
-    // Contempt freezing only runs with particle mode off, where visit counts
-    // stay integral, so the exact comparison against nscl is safe.
+    // Contempt freezing only runs when backups stay integral (PUCT or
+    // deterministic Gumbel, where weight == 1.0f), so the exact comparison
+    // against nscl is safe.
     if (nscl > 0 && i % 2 == 1 &&
         static_cast<int>(child_visits) == nscl &&
         arena.nodes[idx].num_children > 0) {
@@ -390,13 +417,15 @@ int mcts_select(BatchEvaluator &batch_eval, TreeArena &arena,
   // SELECTION
   while (arena.nodes[current_idx].num_children > 0) {
     U32 best_child;
-    if (particle_eta != 0.0f) {
+    if (nscl > 0 && pending.depth % 2 == 1 &&
+        arena.nodes[current_idx].visits.load(std::memory_order_relaxed) >
+            nscl) {
+      best_child = sample_frozen_child(arena, current_idx);
+    } else if (particle_eta < 0.0f) {
+      best_child = select_best_gumbel(arena, current_idx);
+    } else if (particle_eta > 0.0f) {
       best_child = sample_particle_child(arena, current_idx, particle_eta,
                                          pending.weight);
-    } else if (nscl > 0 && pending.depth % 2 == 1 &&
-               arena.nodes[current_idx].visits.load(
-                   std::memory_order_relaxed) > nscl) {
-      best_child = sample_frozen_child(arena, current_idx);
     } else {
       best_child = select_best_puct(arena, current_idx);
     }

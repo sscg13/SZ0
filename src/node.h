@@ -62,6 +62,7 @@ struct PendingRollout {
 bool is_repetition(const Position &pos, const std::vector<U64> &game_hashes,
                    const std::vector<U64> &rollout_hashes);
 U32 select_best_puct(const TreeArena &arena, U32 node_idx);
+U32 select_best_gumbel(const TreeArena &arena, U32 node_idx);
 
 // PUCT exploration constant used by select_best_puct (CPuct UCI option).
 extern float cpuct_value;

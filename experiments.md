@@ -647,6 +647,44 @@ ceiling — but also raises traffic, so it is costly for datagen unless
 nodes/move can drop. Note the run4 evidence that depth costs full FLOPs price
 while width is partially discounted.
 
+### Intermediate architecture points: 8 blocks / `d_qk_head` 48
+
+The adopted changes were taken at the endpoints — 6→10 blocks
+(+33.1 ± 24.8 @ 5000 nodes, −38% datagen) and qk 32→64 (+20.9 ± 17.7, −20%
+datagen) — but the quality-per-nps knee was never located. Both cost full price
+in traffic (depth especially; the net is memory-bound), so an intermediate
+point may keep most of the Elo for a fraction of the throughput loss. This is a
+trade-off question, not "is X better than Y".
+
+| config | predicted Elo vs baseline | vs floor (~10) |
+|---|---|---|
+| 8 blocks (from 6) | ~+16 @ 5000 nodes, ~+9 at TC | 1.6× / <1× |
+| qk 48 (from 32) | ~+12–16 | 1.2–1.6× |
+| 8 blocks + qk 48 (from 6/32) | ~+25–30 | 2.5–3× |
+
+qk 48 is interpolated from the measured concavity: 32→16 costs 37.5 while
+32→64 buys 20.9, so the curve is already flattening against the rank-64
+ceiling. It sits *below* the ceiling, so it should be partially constrained —
+how much is the question.
+
+**Both single-change arms are predicted sub-2× floor**, the regime the standing
+rules call unmeasurable with one seed. `validation.py --vs` cancels batch
+difficulty but not seed variance, so its tight CI is falsely precise here. Run
+2–3 seeds per config; use the `--vs` screen for ranking only, never as a verdict.
+The joint arm is the only point comfortably above the floor and should be the
+operating-point candidate even though it cannot attribute the effect.
+
+**Measure the cost side on the current pipeline.** The run4 nps figures (47K
+for qk64, −38% for 10 blocks) predate the inference-path fixes and carry ~28%
+host-side overhead; today's baseline is 70K pipelined. Compare nps only at equal
+nodes/move and equal batch fill, and pin the eval set before any `--vs` read
+(`validation.py` globs `*.data`). Verify each checkpoint's actual config
+immediately after training — the mislabeled `d_ff 512` net made a complete tour
+of a match, a loss test, a datagen reading and an adopted default.
+
+Both changes break checkpoint restore, so this must happen at a run boundary —
+run5 is that boundary.
+
 ### `num_heads` 8 → 16
 
 **Decouple `d_v_head` first** or it is three variables at once: the scores
