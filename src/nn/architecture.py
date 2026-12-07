@@ -57,7 +57,7 @@ class Attention(nn.Module):
     # QK and V head dims, decoupled from each other and from d_model.
     # None => d_model // num_heads (unchanged). Decoupling V matters when
     # changing num_heads, which would otherwise silently rescale it.
-    d_qk_head: int = 64
+    d_qk_head: int = 32
     d_v_head: int = None
     # Compute dtype. Weights always stay float32 (see param_dtype below), so
     # bfloat16 here is mixed precision with fp32 master weights, not bf16
@@ -195,7 +195,7 @@ class ShatranjBlock(nn.Module):
     d_model: int = 256
     num_heads: int = 8
     d_ff: int = 256
-    d_qk_head: int = 64
+    d_qk_head: int = 32
     d_v_head: int = None
     dtype: jnp.dtype = jnp.float32
     dyn_bias_code: int = 0
@@ -215,7 +215,7 @@ class ShatranjBlock(nn.Module):
         return x
 
 class ShatranjNet(nn.Module):
-    num_layers: int = 10
+    num_layers: int = 6
     d_model: int = 256
     num_heads: int = 8
     # int = uniform width; tuple of length num_layers = per-layer widths
@@ -226,7 +226,7 @@ class ShatranjNet(nn.Module):
     # +0.0002 +/- 0.0018 and a 400-game match at +6.9 +/- 15.8 both said no
     # effect, while datagen dropped 4.3%.
     d_ff: Union[int, Sequence[int]] = 256
-    d_qk_head: int = 64
+    d_qk_head: int = 32
     d_v_head: int = None
     # Policy head width. The head is a single bilinear form:
     #   policy[i,j] = (x_i W_from) . (x_j W_to) = x_i^T A x_j,  A = W_from W_to^T

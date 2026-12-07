@@ -94,7 +94,8 @@ void backprop(DatagenGame &game, float value) {
     // When an odd-depth (opponent) node first reaches N_scl visits, freeze each
     // child's current visit count for subsequent Thompson Sampling selection.
     // Datagen backups always add exactly 1, so counts stay integral.
-    if (i % 2 == 1 && static_cast<int>(child_visits) == contempt_nscl &&
+    if (contempt_nscl > 0 && i % 2 == 1 &&
+        static_cast<int>(child_visits) == contempt_nscl &&
         node.num_children > 0) {
       for (U8 c = 0; c < node.num_children; ++c) {
         Node &child = game.arena.nodes[node.first_child_idx + c];
@@ -145,7 +146,7 @@ bool select(DatagenGame &game, std::mt19937 &rng, bool use_gumbel) {
   while (game.arena.nodes[current_idx].num_children > 0) {
     U32 best_child_idx;
     // Odd-depth nodes are opponent moves: use Thompson Sampling once frozen.
-    if (depth % 2 == 1 &&
+    if (contempt_nscl > 0 && depth % 2 == 1 &&
         game.arena.nodes[current_idx].visits.load(std::memory_order_relaxed) >
             contempt_nscl) {
       best_child_idx = sample_frozen_child(game.arena, current_idx, rng);

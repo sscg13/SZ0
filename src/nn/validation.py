@@ -12,8 +12,9 @@ Usage:
     python src/nn/validation.py --run-dir sz0_run3 --blocks 6 --step 28
     python src/nn/validation.py --run-dir sz0_10blocks --batches 2000
 
-`--blocks` must match the checkpoint's architecture (architecture.py currently
-defaults to 10; run3 nets are 6). Use the same --seed and --batches across
+`--blocks` and `--d-qk-head` must match the checkpoint's architecture
+(architecture.py currently defaults to run3: 6 blocks, d_qk_head 32; run4 nets
+are 10 blocks, d_qk_head 64). Use the same --seed and --batches across
 checkpoints so they see identical batches.
 """
 

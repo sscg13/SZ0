@@ -60,5 +60,7 @@ constexpr int datagenbatchsize = 284;
 constexpr int datagenthreads = 8;
 // Must match the batch dimension the search ONNX model was exported with.
 constexpr int searchbatchsize = 32;
-// Search-contempt node limit for datagen
-constexpr int contempt_nscl = 1;
+// Search-contempt node limit for datagen (0 = disabled).
+// nscl=1 poisoned root_q with a +0.055..+0.107 optimism bias (worse corr with z
+// than raw static_q) and degraded both run3 and run4 under Q_WEIGHT=48.
+constexpr int contempt_nscl = 0;

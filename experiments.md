@@ -54,6 +54,11 @@ not conclusions about any one change.
   checkpoints scored at different times.
 - **nps is comparable only at equal nodes/move**, and only at equal batch fill —
   fill decays through a run as games reach endgames.
+- **Audit every datagen change with [testing/datagen_audit.py](testing/datagen_audit.py)
+  (`--net`) before training on it.** Verify `root_q − static_q ≈ 0`,
+  `corr(root_q, z) > corr(static_q, z)`, healthy `argmax agreement`, and expected
+  policy entropy. Validation loss on the *new* window alone will celebrate a
+  biased target (the net fits its own bias easily while real play collapses).
 - **Verify a checkpoint's actual config immediately after training** (dump the
   orbax tree or Netron the ONNX). A mislabeled `d_ff 512` net propagated through
   a match, a loss test, a datagen reading and an adopted default before it was
@@ -107,6 +112,11 @@ worth keeping, because a rule without its scar is easy to talk yourself out of.
   null, because a negative finding ("no surplus capacity") is far weaker evidence
   than a positive one. Treat a clean diagnostic as permission to run the
   experiment, not as a prediction of its outcome.
+- Attributed ~+100 Elo in late run3 to **`contempt_nscl = 1`**, then spent
+  several failed run4 RL iterations debugging it before a run3 control and
+  `datagen_audit.py` showed `run921`/`run960`/`run982` had all been generated
+  with `nscl = 0` (the server binary wasn't rebuilt until `run983`). Confirm the
+  binary you think is running actually is, and audit the `.data` it writes.
 
 **Architecture**
 
@@ -172,13 +182,51 @@ Gumbel alone.
 
 Open follow-ups:
 
-- combine the new (Gumbel greedy) selection with search contempt
+- audit clean `nscl = 0` datagen with `datagen_audit.py` and re-run run4 RL on
+  uncontaminated data (discarding `run983`+ contempt chunks)
+- revisit `Q_WEIGHT = 48` (`train.py:31`) — ~24× value-logit gradient leverage
+  for `root_q` over game outcome `z` lets any search bias hijack the value head
+- evaluate `nscl = 0` + root Dirichlet noise and/or Playout Cap Randomization
+  (faster datagen with unbiased `root_q`, plus optional Gumbel improved-policy
+  targets via `SZ0_DATAGEN_GUMBEL=1`)
 - less nodes per datagen? most direct way to get faster datagen
 
-## Search Contempt
+## Search Contempt — **retracted and disabled (`contempt_nscl = 0`)**
 
-- Replaced temperature-based move selection as the source of self-play diversity.
-- Gained roughly 100 elo in the span of a few nets, but maybe confounded by standard self-play gains
+Earlier attributed ~+100 Elo in late run3 to `contempt_nscl = 1`. **That was
+false:** auditing the actual `.data` files with
+[testing/datagen_audit.py](testing/datagen_audit.py) against
+`sz0_run3_epoch27_dynamic.onnx` (20,000 positions each) showed that all of run3
+through `run982.data` was generated with `nscl = 0` (the datagen binary hadn't
+been rebuilt with `contempt_nscl = 1` until `run983.data`).
+
+| Metric | `run982` (`c=2, nscl=0`) | `test.data` (`c=2, nscl=1`) | `run983` (`c=1, nscl=1`) |
+|---|---|---|---|
+| `root_q` mean | `−0.0018` | `+0.0521` | `+0.1027` |
+| `root_q − static_q` | `+0.0013` (`48.3% > 0`) | **`+0.0546`** (`58.4%`) | **`+0.1068`** (`71.0%`) |
+| ↳ losing / level / winning | `−0.011 / +0.001 / +0.019` | `+0.095 / +0.033 / +0.126` | `+0.162 / +0.074 / +0.180` |
+| `corr(root_q, z)` vs `static_q` | `+0.719` vs `+0.708` | **`+0.583` vs `+0.600`** | **`+0.534` vs `+0.572`** |
+| `\|root_q − z\|` vs `static_q` | `0.2191` vs `0.2270` | `0.3629` vs `0.3694` | **`0.4493` vs `0.4474`** |
+| Policy entropy / eff. #moves | `1.2241` / `3.995` | `1.1384` / `3.724` | `0.9872` / `3.237` |
+| `KL(visits \|\| prior)` | `0.0339` | `0.1296` (3.8×) | `0.2969` (8.8×) |
+| Outcome W / D / L | `14 / 72 / 14` | `22 / 56 / 22` | `26 / 47 / 26` |
+
+**Mechanism:** at `contempt_nscl = 1`, every odd-depth opponent node freezes
+after 1 child visit onto a single deterministic `argmax P` move (zero opponent
+search, no sampling). Our 300-node search exploits this 0-node opponent,
+inflating `root_q` by `+0.055` at `c=2` and `+0.107` at `c=1` (sharper search
+exploits the frozen opponent twice as hard) and making 300-node `root_q` predict
+game outcomes *worse* than the raw 0-node net. Under `Q_WEIGHT = 48`, training
+aggressively fits this biased `root_q` — producing a large deceptive Value loss
+drop on the new window (e.g. `Value −0.0785`, 82% from `48·q_mse`, while
+`Policy` regressed `+0.0038`) and degrading real gameplay. Confirmed identically
+on both run4 and a restarted run3 RL control.
+
+Disabled by setting `contempt_nscl = 0` in `src/consts.h` and guarding both
+contempt checks in `src/datagen.cpp` with `contempt_nscl > 0` (without that
+guard, `nscl = 0` would freeze on visit 0 and fall back to uniform random
+opponent replies). Note that `datagen.cpp` already retains `get129600FEN`
+randomized starts and root move-sampling temperature (`1.0 → 0.3`).
 
 ---
 

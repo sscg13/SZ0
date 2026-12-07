@@ -301,8 +301,11 @@ int main(int argc, char *argv[]) {
     std::cout << "Starting Data Generation Engine...\n";
     std::cout << "Using weights file: " << default_weights << "\n";
     std::cout << "Selection: "
-              << (use_gumbel ? "Gumbel (deterministic)" : "PUCT (c=2.0)")
-              << " + contempt (nscl=" << contempt_nscl << ")\n";
+              << (use_gumbel ? "Gumbel (deterministic)" : "PUCT (c=2.0)");
+    if (contempt_nscl > 0) {
+      std::cout << " + contempt (nscl=" << contempt_nscl << ")";
+    }
+    std::cout << "\n";
     std::cout << "Nodes/Move: " << node_limit << "\n";
     std::cout << "Position target: " << num_positions << "\n";
     std::cout << "Data Output: " << outputfile << ".data\n";
