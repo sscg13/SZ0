@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
@@ -294,18 +295,31 @@ int main(int argc, char *argv[]) {
     // Sharper visit targets also sharpen the temperature move sampling, which
     // costs opening diversity. Re-tune only against a data-quality measurement.
     cpuct_value = 2.0f;
+    if (const char *dg_cpuct_env = std::getenv("SZ0_DATAGEN_CPUCT")) {
+      if (dg_cpuct_env[0] != '\0') {
+        char *end = nullptr;
+        float parsed = std::strtof(dg_cpuct_env, &end);
+        if (end == dg_cpuct_env || *end != '\0' || !std::isfinite(parsed) ||
+            parsed <= 0.0f) {
+          std::cerr << "Invalid SZ0_DATAGEN_CPUCT='" << dg_cpuct_env
+                    << "' (expected positive float)\n";
+          return 1;
+        }
+        cpuct_value = parsed;
+      }
+    }
 
     const char *dg_gumbel_env = std::getenv("SZ0_DATAGEN_GUMBEL");
     bool use_gumbel = (dg_gumbel_env && dg_gumbel_env[0] == '1');
 
     std::cout << "Starting Data Generation Engine...\n";
     std::cout << "Using weights file: " << default_weights << "\n";
-    std::cout << "Selection: "
-              << (use_gumbel ? "Gumbel (deterministic)" : "PUCT (c=2.0)");
-    if (contempt_nscl > 0) {
-      std::cout << " + contempt (nscl=" << contempt_nscl << ")";
+    std::cout << "Selection: ";
+    if (use_gumbel) {
+      std::cout << "Gumbel (deterministic)\n";
+    } else {
+      std::cout << "PUCT (c=" << cpuct_value << ")\n";
     }
-    std::cout << "\n";
     std::cout << "Nodes/Move: " << node_limit << "\n";
     std::cout << "Position target: " << num_positions << "\n";
     std::cout << "Data Output: " << outputfile << ".data\n";

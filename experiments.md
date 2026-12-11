@@ -222,11 +222,18 @@ drop on the new window (e.g. `Value −0.0785`, 82% from `48·q_mse`, while
 `Policy` regressed `+0.0038`) and degrading real gameplay. Confirmed identically
 on both run4 and a restarted run3 RL control.
 
-Disabled by setting `contempt_nscl = 0` in `src/consts.h` and guarding both
-contempt checks in `src/datagen.cpp` with `contempt_nscl > 0` (without that
-guard, `nscl = 0` would freeze on visit 0 and fall back to uniform random
-opponent replies). Note that `datagen.cpp` already retains `get129600FEN`
-randomized starts and root move-sampling temperature (`1.0 → 0.3`).
+Removed from datagen (`src/datagen.cpp`, `src/consts.h`). Note that
+`datagen.cpp` retains `get129600FEN` randomized starts and root move-sampling
+temperature (`1.0 → 0.3`), and UCI gameplay retains `ContemptNSCL` (off by
+default).
+
+**Clean continuation confirmed (run3, `c=2.0`, no contempt):**
+- `SZ0-run3` vs `SZ0-run3-epoch28` (`6+0.1`, 1t, `shatranj_unbalanced5.epd`,
+  400 games): **+25.23 ± 16.14 Elo**, LOS **99.90%**, `Ptnml [0, 32, 107, 61, 0]`
+  (PairsRatio 1.91, draws 53.5%).
+- Observed run3 pipeline throughput: **~133K nps** datagen (vs 95K pre-opt,
+  +40%, matching GPU-bound scaling from run4's 70K) and **1.36s / 100 batches**
+  training in fp32 (vs ~2.0s before `9e736c6`).
 
 ---
 

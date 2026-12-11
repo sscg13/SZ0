@@ -180,11 +180,12 @@ public:
 
       std::vector<const char *> keys = {"device_id", "arena_extend_strategy"};
       std::vector<const char *> values = {"0", "kSameAsRequested"};
-      // SZ0_CUDA_GRAPH=1 opts into graph capture. Off by default: capture
-      // pins the batch shape for the session's lifetime, so it is a behaviour
-      // change, not just a speedup.
+      // CUDA graph capture is enabled by default on CUDA builds when
+      // fixed_batch > 0. Set SZ0_CUDA_GRAPH=0 to disable (e.g. for legacy
+      // pre-bc568c3 ONNX models containing CPU Clip ops, or uncaptured A/B).
       const char *want_graph = std::getenv("SZ0_CUDA_GRAPH");
-      if (want_graph && want_graph[0] == '1' && fixed_batch > 0) {
+      bool enable_graph = (!want_graph || want_graph[0] != '0');
+      if (enable_graph && fixed_batch > 0) {
         keys.push_back("enable_cuda_graph");
         values.push_back("1");
         cuda_graph_ = true;
