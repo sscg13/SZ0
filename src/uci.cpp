@@ -54,7 +54,7 @@ void uci() {
           << "option name ParticleEta type spin default 150 min 100 max "
              "400\n"
           << "option name ParticleGreedy type check default true\n"
-          << "option name CPuct type spin default 200 min 25 max 800\n"
+          << "option name CPuct type spin default 120 min 25 max 800\n"
           << "uciok\n";
     }
     if (token == "isready") {
@@ -286,15 +286,15 @@ int main(int argc, char *argv[]) {
     int node_limit = atoi(argv[3]);
     std::string outputfile(argv[4]);
 
-    // Datagen never receives setoption; pin its PUCT constant here.
-    // Reverted to 2.0 (the value every position in the existing dataset was
-    // generated at). c=1.0 was adopted from a gameplay ladder, where it plays
-    // ~160 Elo stronger than c=2.0 — but datagen is judged on target quality,
-    // not on strength, and c=1.0 measured 14% lower policy-target entropy
-    // (1.017 vs 1.178 nats, 3.24 vs 3.85 effective moves at 300 nodes/move).
-    // Sharper visit targets also sharpen the temperature move sampling, which
-    // costs opening diversity. Re-tune only against a data-quality measurement.
-    cpuct_value = 2.0f;
+    // Datagen never receives setoption; pin its PUCT constant here (overridable
+    // via SZ0_DATAGEN_CPUCT). Adopted 1.2 after the clean epoch32 40K-position
+    // audit (c = 1.0..2.0): the earlier "-14% entropy at c=1.0" figure was
+    // contaminated by contempt_nscl=1. Clean c=1.2 keeps policy entropy within
+    // -2.3% of c=2.0 (1.1716 vs 1.1997 nats), draw rate unchanged (70.2% vs
+    // 69.2%), and unbiased root_q (+0.0029 vs static_q), while increasing
+    // KL(visits || prior) 1.83x (0.0702 vs 0.0383) and argmax overrides from
+    // 7.9% to 12.4%.
+    cpuct_value = 1.2f;
     if (const char *dg_cpuct_env = std::getenv("SZ0_DATAGEN_CPUCT")) {
       if (dg_cpuct_env[0] != '\0') {
         char *end = nullptr;

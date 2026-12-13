@@ -24,8 +24,8 @@ void TreeArena::resize(int megabytes) {
 }
 
 // PUCT exploration constant; settable via the CPuct UCI option (datagen
-// keeps the default).
-float cpuct_value = 2.0f;
+// defaults to 1.2 as well, overridable via SZ0_DATAGEN_CPUCT).
+float cpuct_value = 1.2f;
 
 U32 select_best_puct(const TreeArena &arena, U32 node_idx) {
   const Node &parent = arena.nodes[node_idx];
