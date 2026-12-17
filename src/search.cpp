@@ -3,7 +3,11 @@
 #include "position.h"
 
 #include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <future>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <thread>
 
@@ -12,6 +16,72 @@
 // in local tests.
 #if defined(USE_CUDA) || defined(USE_BATCHED_SEARCH)
 #define BATCHED_SEARCH
+#endif
+
+#ifdef BATCHED_SEARCH
+// One long-lived thread runs every search's inference loop. ORT's CUDA EP
+// builds a per-thread context (cuBLAS/cuDNN handles, workspace and, with CUDA
+// graphs on, a captured graph) the first time a thread calls Run. Spawning a
+// fresh inference thread per move therefore allocated a new context per move,
+// and enough of them exhausted GPU memory (CUBLAS_STATUS_ALLOC_FAILED in
+// cublasCreate) after a few dozen games in a match manager that reuses the
+// engine process. Reusing one thread keeps exactly one context.
+namespace {
+class InferWorker {
+  std::mutex m_;
+  std::condition_variable cv_;
+  std::function<void()> job_;
+  bool quit_ = false;
+  std::thread th_;
+
+  void loop() {
+    for (;;) {
+      std::function<void()> j;
+      {
+        std::unique_lock<std::mutex> lk(m_);
+        cv_.wait(lk, [&] { return quit_ || static_cast<bool>(job_); });
+        if (!job_)
+          return;
+        j = std::move(job_);
+        job_ = nullptr;
+      }
+      j();
+    }
+  }
+
+public:
+  InferWorker() : th_([this] { loop(); }) {}
+  ~InferWorker() { shutdown(); }
+  void shutdown() {
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      quit_ = true;
+    }
+    cv_.notify_all();
+    if (th_.joinable())
+      th_.join();
+  }
+  std::future<void> post(std::function<void()> f) {
+    auto task = std::make_shared<std::packaged_task<void()>>(std::move(f));
+    std::future<void> fut = task->get_future();
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      job_ = [task] { (*task)(); };
+    }
+    cv_.notify_all();
+    return fut;
+  }
+};
+
+InferWorker &infer_worker() {
+  static InferWorker w;
+  return w;
+}
+} // namespace
+
+void shutdown_inference_worker() { infer_worker().shutdown(); }
+#else
+void shutdown_inference_worker() {}
 #endif
 
 std::atomic<bool> stop_search(false);
@@ -241,7 +311,8 @@ void search_position(NNEvaluator &nn, TreeArena &arena,
   // fires, maximising GPU utilisation.
   int max_in_flight = (searchbatchsize + threadcount - 1) / threadcount;
   BatchEvaluator batch_eval(nn, searchbatchsize);
-  std::thread infer_thread([&batch_eval] { batch_eval.run_inference_loop(); });
+  std::future<void> infer_done = infer_worker().post(
+      [&batch_eval] { batch_eval.run_inference_loop(); });
 #endif
 
   auto start = std::chrono::steady_clock::now();
@@ -298,7 +369,7 @@ void search_position(NNEvaluator &nn, TreeArena &arena,
 #ifdef BATCHED_SEARCH
   // All workers are done — no more submit() calls can arrive.
   batch_eval.stop();
-  infer_thread.join();
+  infer_done.get();
 #endif
 
   auto now = std::chrono::steady_clock::now();

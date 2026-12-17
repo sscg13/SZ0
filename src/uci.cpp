@@ -258,6 +258,7 @@ void uci() {
   // the driver down, and ORT's cudaStreamDestroy / cudaGraphExecDestroy fail
   // with "driver shutting down". Those throw from a destructor, so the
   // process aborts instead of exiting. Covers both `quit` and stdin EOF.
+  shutdown_inference_worker();
   nn.reset();
 }
 
