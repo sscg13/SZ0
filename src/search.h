@@ -8,6 +8,11 @@
 // importance weights conflict with integral contempt freezing).
 // particle_eta < 0 enables deterministic Gumbel visit-matching selection,
 // which keeps unit weights and composes with search contempt.
+// Joins the persistent inference thread (batched builds). Call before the
+// NNEvaluator is destroyed so ORT's per-thread CUDA context is released while
+// the session and driver are still alive.
+void shutdown_inference_worker();
+
 void search_position(NNEvaluator &nn, TreeArena &arena,
                      const Position &current_pos,
                      const std::vector<uint64_t> &game_hashes, int timelimit,
