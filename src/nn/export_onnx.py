@@ -53,21 +53,28 @@ def export_jax_to_onnx(checkpoint_base_dir, step_to_load, output_onnx_path, batc
         jax.ShapeDtypeStruct(shape=(batch_size,), dtype=jnp.int32)
     ]
     print("3. Exporting to ONNX...")
-    to_onnx(
-        forward_pass,
-        input_signatures, 
-        return_mode="file",
-        output_path=f"temp_{output_onnx_path}",
-        opset=20
-    )
-    
-    print("4. Optimizing...")
-    optimized = optimize_model(
-        f"temp_{output_onnx_path}",
-        model_type='bert', # generic transformer
-        num_heads=model.num_heads,
-        hidden_size=model.d_model
-    )
+    temp_path = f"temp_{output_onnx_path}"
+    try:
+        to_onnx(
+            forward_pass,
+            input_signatures,
+            return_mode="file",
+            output_path=temp_path,
+            opset=20
+        )
+
+        print("4. Optimizing...")
+        optimized = optimize_model(
+            temp_path,
+            model_type='bert', # generic transformer
+            num_heads=model.num_heads,
+            hidden_size=model.d_model
+        )
+    finally:
+        # The unoptimized export is only an intermediate; optimize_model has
+        # loaded it into memory by now, so drop it even if a step failed.
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
     
     if (convert_fp16):
         optimized.convert_float_to_float16()
