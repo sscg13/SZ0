@@ -193,7 +193,7 @@ void expand(DatagenGame &game, const float *policy, const float *value_logits,
 void generate_batched_selfplay_games(NNEvaluator &nn,
                                      const std::string &output_prefix,
                                      U64 nodecount, int total_positions,
-                                     bool use_gumbel) {
+                                     bool use_gumbel, bool use_tree_reuse) {
   std::string filename = output_prefix + ".data";
   std::ofstream out(filename, std::ios::binary | std::ios::app);
   if (!out.is_open()) {
@@ -250,6 +250,11 @@ void generate_batched_selfplay_games(NNEvaluator &nn,
   // of times a leaf could not be expanded because the arena was full.
   std::atomic<size_t> peak_arena_nodes{0};
   std::atomic<U64> total_arena_overflows{0};
+  std::atomic<U64> total_reuse_hits{0};
+  std::atomic<U64> total_nonterminal_moves{0};
+  std::atomic<U64> total_reused_visits{0};
+  std::atomic<U64> total_kept_nodes{0};
+  std::atomic<U64> total_visit_mismatches{0};
 
   // Handshake between the workers and the dedicated inference thread, one per
   // pool. `submitted` counts batches handed over, `completed` counts batches
@@ -344,6 +349,18 @@ void generate_batched_selfplay_games(NNEvaluator &nn,
     // touches a shared atomic.
     size_t local_peak_arena = 0;
     U64 local_overflows = 0;
+    U64 local_reuse_hits = 0;
+    U64 local_nonterminal_moves = 0;
+    U64 local_reused_visits = 0;
+    U64 local_kept_nodes = 0;
+    U64 local_visit_mismatches = 0;
+
+    // One scratch arena per worker thread for BFS subtree compaction (only
+    // allocated when tree reuse is enabled).
+    std::unique_ptr<Node[]> scratch_nodes;
+    if (use_tree_reuse) {
+      scratch_nodes = std::make_unique<Node[]>(datagenarenasize);
+    }
 
     for (int p = 0; p < kBatchSlots; ++p) {
       for (int i = start_idx; i < end_idx; ++i) {
@@ -419,10 +436,11 @@ void generate_batched_selfplay_games(NNEvaluator &nn,
                  batch_value + static_cast<size_t>(b) * 3, local_overflows);
         }
 
-        if (g.rollouts_completed >= nodecount) {
+        while (nodecount > 0 && g.rollouts_completed >= nodecount) {
           Node &root = g.arena.nodes[0];
           int game_result = 0;
           bool is_terminal = false;
+          int selected_c = -1;
 
           if (root.num_children == 0) {
             game_result = g.root_pos.stm ? 1 : -1;
@@ -435,13 +453,20 @@ void generate_batched_selfplay_games(NNEvaluator &nn,
                       std::memory_order_relaxed);
             }
 
+            float root_visits = root.visits.load(std::memory_order_relaxed);
+            if (std::fabs(root_visits -
+                          static_cast<float>(g.rollouts_completed)) > 1e-3f ||
+                std::fabs(total_child_visits - (root_visits - 1.0f)) > 1e-3f) {
+              ++local_visit_mismatches;
+            }
+
             TrainingPosition train_pos;
             train_pos.halfmove_clock = g.root_pos.halfmovecount;
             get_canonical_tokens(g.root_pos, train_pos.board_tokens);
             train_pos.num_moves = root.num_children;
             train_pos.root_q =
                 root.value_sum.load(std::memory_order_relaxed) /
-                std::max(1.0f, root.visits.load(std::memory_order_relaxed));
+                std::max(1.0f, root_visits);
 
             float temperature;
             if (g.ply_count < 60) {
@@ -463,6 +488,7 @@ void generate_batched_selfplay_games(NNEvaluator &nn,
             }
 
             // Default to greedy best move; overridden below for T > 0
+            selected_c = best_child_idx;
             Move selected_move =
                 g.arena.nodes[root.first_child_idx + best_child_idx].move;
 
@@ -498,6 +524,7 @@ void generate_batched_selfplay_games(NNEvaluator &nn,
                     std::memory_order_relaxed);
                 cumulative += std::pow(v / max_visits, inv_temp);
                 if (random_choice <= cumulative) {
+                  selected_c = c;
                   selected_move = g.arena.nodes[root.first_child_idx + c].move;
                   break;
                 }
@@ -524,6 +551,11 @@ void generate_batched_selfplay_games(NNEvaluator &nn,
             }
           }
 
+          // Sample high-water mark before reset/compaction/clear.
+          local_peak_arena =
+              std::max(local_peak_arena,
+                       g.arena.active_nodes.load(std::memory_order_relaxed));
+
           if (is_terminal) {
             for (int ply = 0; ply < g.ply_count; ++ply) {
               if (game_result == 0) {
@@ -547,18 +579,29 @@ void generate_batched_selfplay_games(NNEvaluator &nn,
 
               g.reset(rng);
             }
+          } else {
+            if (g.root_pos.halfmovecount == 0) {
+              g.game_hashes.clear();
+            }
+            U32 chosen_idx = root.first_child_idx + selected_c;
+            if (use_tree_reuse &&
+                g.arena.nodes[chosen_idx].num_children > 0) {
+              // Do not touch `root` after reuse_subtree swaps buffers.
+              size_t kept = g.arena.reuse_subtree(chosen_idx, scratch_nodes);
+              float reused =
+                  g.arena.nodes[0].visits.load(std::memory_order_relaxed);
+              g.rollouts_completed = static_cast<int>(reused);
+              local_reused_visits += static_cast<U64>(reused);
+              local_reuse_hits += 1;
+              local_kept_nodes += kept;
+            } else {
+              g.arena.clear();
+              g.rollouts_completed = 0;
+            }
+            if (use_tree_reuse) {
+              local_nonterminal_moves += 1;
+            }
           }
-
-          if (g.root_pos.halfmovecount == 0 && !is_terminal) {
-            g.game_hashes.clear();
-          }
-          // Sampled here because the arena is cleared once per root move, so
-          // this is its high-water mark for one search of `nodecount` rollouts.
-          local_peak_arena =
-              std::max(local_peak_arena,
-                       g.arena.active_nodes.load(std::memory_order_relaxed));
-          g.arena.clear();
-          g.rollouts_completed = 0;
         }
       }
 
@@ -674,6 +717,14 @@ void generate_batched_selfplay_games(NNEvaluator &nn,
     // Every exit above breaks out of the loop, so one merge here covers all of
     // them. No fetch_max before C++26, hence the CAS.
     total_arena_overflows.fetch_add(local_overflows, std::memory_order_relaxed);
+    total_reuse_hits.fetch_add(local_reuse_hits, std::memory_order_relaxed);
+    total_nonterminal_moves.fetch_add(local_nonterminal_moves,
+                                      std::memory_order_relaxed);
+    total_reused_visits.fetch_add(local_reused_visits,
+                                  std::memory_order_relaxed);
+    total_kept_nodes.fetch_add(local_kept_nodes, std::memory_order_relaxed);
+    total_visit_mismatches.fetch_add(local_visit_mismatches,
+                                     std::memory_order_relaxed);
     size_t seen = peak_arena_nodes.load(std::memory_order_relaxed);
     while (local_peak_arena > seen &&
            !peak_arena_nodes.compare_exchange_weak(seen, local_peak_arena,
@@ -756,9 +807,50 @@ void generate_batched_selfplay_games(NNEvaluator &nn,
               << "\n";
   }
 
+  auto end = std::chrono::high_resolution_clock::now();
+  double elapsed_s =
+      std::chrono::duration<double>(end - begin).count();
+  int written = positions_written.load(std::memory_order_relaxed);
+  U64 evals = total_nodes_evaluated.load(std::memory_order_relaxed);
+  std::cout << "\nFinished " << written << " positions in " << elapsed_s
+            << "s";
+  if (elapsed_s > 0.0) {
+    std::cout << " (" << (written / elapsed_s) << " pos/s, "
+              << (evals / elapsed_s) << " evals/s)";
+  }
+  if (written > 0) {
+    std::cout << ", " << (static_cast<double>(evals) / written) << " evals/pos";
+  }
+  std::cout << "\n";
+
+  if (use_tree_reuse) {
+    U64 hits = total_reuse_hits.load(std::memory_order_relaxed);
+    U64 moves = total_nonterminal_moves.load(std::memory_order_relaxed);
+    U64 reused = total_reused_visits.load(std::memory_order_relaxed);
+    U64 kept = total_kept_nodes.load(std::memory_order_relaxed);
+    double hit_pct = moves > 0 ? (100.0 * hits / moves) : 0.0;
+    double avg_reused = moves > 0 ? (static_cast<double>(reused) / moves) : 0.0;
+    double reused_pct =
+        (moves > 0 && nodecount > 0) ? (100.0 * avg_reused / nodecount) : 0.0;
+    double avg_kept = hits > 0 ? (static_cast<double>(kept) / hits) : 0.0;
+    double expected_speedup =
+        reused_pct < 100.0 ? (100.0 / (100.0 - reused_pct)) : 0.0;
+    std::cout << "Tree reuse: " << hits << " / " << moves << " moves ("
+              << hit_pct << "%), avg reused " << avg_reused << " / "
+              << nodecount << " visits (" << reused_pct << "%), avg kept "
+              << avg_kept << " nodes, implied speedup " << expected_speedup
+              << "x\n";
+  }
+
+  U64 mismatches = total_visit_mismatches.load(std::memory_order_relaxed);
+  if (mismatches > 0) {
+    std::cout << "WARNING: " << mismatches
+              << " root visit-count invariant mismatches detected!\n";
+  }
+
   size_t peak = peak_arena_nodes.load(std::memory_order_relaxed);
   U64 overflows = total_arena_overflows.load(std::memory_order_relaxed);
-  std::cout << "\nPeak arena occupancy: " << peak << " / " << datagenarenasize
+  std::cout << "Peak arena occupancy: " << peak << " / " << datagenarenasize
             << " nodes (" << (100.0 * peak / datagenarenasize) << "%, "
             << (peak * sizeof(Node) / 1024) << " KB of "
             << (datagenarenasize * sizeof(Node) / 1024) << " KB per game)\n";

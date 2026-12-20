@@ -23,6 +23,62 @@ void TreeArena::resize(int megabytes) {
   max_nodes = new_max_nodes;
 }
 
+static inline void copy_node_for_reuse(const Node &src, Node &dst) {
+  dst.first_child_idx = src.first_child_idx;
+  dst.visits.store(src.visits.load(std::memory_order_relaxed),
+                   std::memory_order_relaxed);
+  dst.value_sum.store(src.value_sum.load(std::memory_order_relaxed),
+                      std::memory_order_relaxed);
+  dst.prior = src.prior;
+  dst.is_expanding.clear(std::memory_order_relaxed);
+  dst.frozen_visits.store(src.frozen_visits.load(std::memory_order_relaxed),
+                          std::memory_order_relaxed);
+  dst.move = src.move;
+  dst.num_children = src.num_children;
+  dst.virtual_visits.store(0, std::memory_order_relaxed);
+}
+
+size_t TreeArena::reuse_subtree(U32 new_root_idx,
+                                std::unique_ptr<Node[]> &scratch) {
+  size_t cur_active = active_nodes.load(std::memory_order_relaxed);
+  if (!scratch || new_root_idx >= cur_active ||
+      nodes[new_root_idx].num_children == 0) {
+    clear();
+    return 1;
+  }
+
+  Node *src = nodes.get();
+  Node *dst = scratch.get();
+
+  // `dst` acts as its own BFS queue: children are appended contiguously at
+  // `write_idx`, which always stays ahead of `read_idx`.
+  copy_node_for_reuse(src[new_root_idx], dst[0]);
+  size_t write_idx = 1;
+
+  for (size_t read_idx = 0; read_idx < write_idx; ++read_idx) {
+    U8 n = dst[read_idx].num_children;
+    if (n == 0)
+      continue;
+    U32 old_first = dst[read_idx].first_child_idx;
+    if (static_cast<size_t>(old_first) + n > cur_active ||
+        write_idx + n > max_nodes) {
+      // Defensive: should never happen in a valid tree.
+      clear();
+      return 1;
+    }
+    U32 new_first = static_cast<U32>(write_idx);
+    for (U8 i = 0; i < n; ++i) {
+      copy_node_for_reuse(src[old_first + i], dst[new_first + i]);
+    }
+    dst[read_idx].first_child_idx = new_first;
+    write_idx += n;
+  }
+
+  std::swap(nodes, scratch);
+  active_nodes.store(write_idx, std::memory_order_relaxed);
+  return write_idx;
+}
+
 // PUCT exploration constant; settable via the CPuct UCI option (datagen
 // defaults to 1.2 as well, overridable via SZ0_DATAGEN_CPUCT).
 float cpuct_value = 1.2f;

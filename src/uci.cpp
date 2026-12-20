@@ -312,6 +312,8 @@ int main(int argc, char *argv[]) {
 
     const char *dg_gumbel_env = std::getenv("SZ0_DATAGEN_GUMBEL");
     bool use_gumbel = (dg_gumbel_env && dg_gumbel_env[0] == '1');
+    const char *dg_reuse_env = std::getenv("SZ0_DATAGEN_REUSE");
+    bool use_tree_reuse = (dg_reuse_env && dg_reuse_env[0] == '1');
 
     std::cout << "Starting Data Generation Engine...\n";
     std::cout << "Using weights file: " << default_weights << "\n";
@@ -321,6 +323,8 @@ int main(int argc, char *argv[]) {
     } else {
       std::cout << "PUCT (c=" << cpuct_value << ")\n";
     }
+    std::cout << "Tree reuse: "
+              << (use_tree_reuse ? "on (total-visits)\n" : "off\n");
     std::cout << "Nodes/Move: " << node_limit << "\n";
     std::cout << "Position target: " << num_positions << "\n";
     std::cout << "Data Output: " << outputfile << ".data\n";
@@ -328,7 +332,8 @@ int main(int argc, char *argv[]) {
     try {
       NNEvaluator nn(default_weights.c_str(), datagenbatchsize);
       generate_batched_selfplay_games(nn, outputfile, node_limit,
-                                      num_positions, use_gumbel);
+                                      num_positions, use_gumbel,
+                                      use_tree_reuse);
     } catch (const Ort::Exception &e) {
       std::cerr << "Error loading network " << default_weights << " at batch "
                 << datagenbatchsize << ": " << e.what() << "\n";
