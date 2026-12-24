@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -285,12 +287,26 @@ int main(int argc, char *argv[]) {
     int node_limit = atoi(argv[3]);
     std::string outputfile(argv[4]);
 
-    // Datagen never receives setoption; pin its PUCT constant here (matches
-    // tested best c=1.0 rather than the 2.0 gameplay-option default).
-    cpuct_value = 1.0f;
+    // Datagen never receives setoption; default to 2.0 (overridable via
+    // SZ0_DATAGEN_CPUCT).
+    cpuct_value = 2.0f;
+    if (const char *dg_cpuct_env = std::getenv("SZ0_DATAGEN_CPUCT")) {
+      if (dg_cpuct_env[0] != '\0') {
+        char *end = nullptr;
+        float parsed = std::strtof(dg_cpuct_env, &end);
+        if (end == dg_cpuct_env || *end != '\0' || !std::isfinite(parsed) ||
+            parsed <= 0.0f) {
+          std::cerr << "Invalid SZ0_DATAGEN_CPUCT='" << dg_cpuct_env
+                    << "' (expected positive float)\n";
+          return 1;
+        }
+        cpuct_value = parsed;
+      }
+    }
 
     std::cout << "Starting Data Generation Engine...\n";
     std::cout << "Using weights file: " << default_weights << "\n";
+    std::cout << "PUCT c=" << cpuct_value << "\n";
     std::cout << "Nodes/Move: " << node_limit << "\n";
     std::cout << "Position target: " << num_positions << "\n";
     std::cout << "Data Output: " << outputfile << ".data\n";
