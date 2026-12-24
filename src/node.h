@@ -44,6 +44,11 @@ struct TreeArena {
 
   void resize(int megabytes);
   void clear();
+  // Compact the subtree rooted at `new_root_idx` into `scratch` (which must
+  // hold at least `max_nodes` entries), swap buffers so the kept subtree sits
+  // at index 0 with contiguous child slices, and return the new active_nodes.
+  // Falls back to clear() if `new_root_idx` is out of bounds or unexpanded.
+  size_t reuse_subtree(U32 new_root_idx, std::unique_ptr<Node[]> &scratch);
 };
 
 // State preserved between mcts_select and mcts_expand_and_backprop.
