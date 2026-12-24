@@ -93,7 +93,7 @@ void backprop(DatagenGame &game, float value) {
   }
 }
 
-bool select(DatagenGame &game) {
+bool select(DatagenGame &game, bool use_gumbel) {
   game.search_path.clear();
   game.leaf_pos = game.root_pos;
   U32 current_idx = 0;
@@ -104,7 +104,9 @@ bool select(DatagenGame &game) {
 
   // SELECTION
   while (game.arena.nodes[current_idx].num_children > 0) {
-    U32 best_child_idx = select_best_puct(game.arena, current_idx);
+    U32 best_child_idx = use_gumbel
+                             ? select_best_gumbel(game.arena, current_idx)
+                             : select_best_puct(game.arena, current_idx);
     game.leaf_pos.makemove(game.arena.nodes[best_child_idx].move);
     current_idx = best_child_idx;
 
@@ -192,7 +194,7 @@ void expand(DatagenGame &game, const float *policy, const float *value_logits,
 void generate_batched_selfplay_games(NNEvaluator &nn,
                                      const std::string &output_prefix,
                                      U64 nodecount, int total_positions,
-                                     bool use_tree_reuse) {
+                                     bool use_tree_reuse, bool use_gumbel) {
   std::string filename = output_prefix + ".data";
   std::ofstream out(filename, std::ios::binary | std::ios::app);
   if (!out.is_open()) {
@@ -628,7 +630,7 @@ void generate_batched_selfplay_games(NNEvaluator &nn,
         //
         // Bounded: the only false return increments rollouts_completed.
         while (g.rollouts_completed < nodecount) {
-          if (select(g)) {
+          if (select(g, use_gumbel)) {
             pool.needs_nn[i] = 1;
 
             // Lock-free atomic reservation for this board's slot in the batch
