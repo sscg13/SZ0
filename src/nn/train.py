@@ -25,12 +25,15 @@ from dataloader import SparseInMemoryDataLoader
 from dataloader import prefetch
 from architecture import ShatranjNet
 
-def compute_loss(params, apply_fn, batch):
-    # --- HYPERPARAMETERS (Tune these!) ---
-    VALUE_WEIGHT = 1  # Scales up Value Loss to compete with Policy Loss
-    Q_WEIGHT = 48      # How much to care about MCTS Q vs Actual Game Outcome (WDL)
-    # -------------------------------------
+# Defaults for the loss weights; override at runtime with --value-weight /
+# --q-weight. Everything that calls compute_loss without weights
+# (validation.py, benchmark_train.py) keeps using these.
+DEFAULT_VALUE_WEIGHT = 1.0  # Scales Value loss against Policy loss
+DEFAULT_Q_WEIGHT = 48.0     # Q (MCTS value MSE) relative to WDL cross-entropy
 
+
+def loss_components(params, apply_fn, batch):
+    """Unweighted (policy CE, WDL CE, Q MSE) scalars."""
     halfmoves = batch['halfmoves'].squeeze(-1).astype(jnp.int32)
     policy_logits, value_logits = apply_fn({'params': params}, batch['boards'], halfmoves)
     
@@ -59,16 +62,61 @@ def compute_loss(params, apply_fn, batch):
     q_target = batch['target_q'].squeeze(-1)
     
     q_mse_loss = jnp.square(expected_value - q_target).mean()
+    return policy_loss, wdl_loss, q_mse_loss
 
-    # 4. Combine and Balance
-    # Blend the WDL cross-entropy with the Q MSE
-    combined_value_loss = wdl_loss + (Q_WEIGHT * q_mse_loss)
-    #combined_value_loss = q_mse_loss
-    
-    # Scale up the value loss so it doesn't get drowned out by the policy loss
-    total_loss = policy_loss + (VALUE_WEIGHT * combined_value_loss)
-    
+
+def compute_loss(params, apply_fn, batch,
+                 value_weight=DEFAULT_VALUE_WEIGHT, q_weight=DEFAULT_Q_WEIGHT):
+    policy_loss, wdl_loss, q_mse_loss = loss_components(params, apply_fn, batch)
+
+    # Blend the WDL cross-entropy with the Q MSE, then scale the whole value
+    # loss against policy. The logged "Val" is the blended value loss before
+    # value_weight, so it stays comparable across --value-weight settings.
+    combined_value_loss = wdl_loss + (q_weight * q_mse_loss)
+    total_loss = policy_loss + (value_weight * combined_value_loss)
+
     return total_loss, (policy_loss, combined_value_loss, wdl_loss, q_mse_loss)
+
+
+def _tree_dot(a, b):
+    return sum(jnp.vdot(x, y) for x, y in
+               zip(jax.tree_util.tree_leaves(a), jax.tree_util.tree_leaves(b)))
+
+
+def make_grad_stats(apply_fn):
+    """Per-loss-term gradient diagnostics for one batch.
+
+    One forward pass and three backward passes (vjp), each term scaled by the
+    weight it actually carries in the total loss, so the numbers describe the
+    update the optimiser sees:
+      norm[i]   L2 norm of the weighted gradient of term i (policy, wdl, q)
+      share[i]  <g_i, g_total> / |g_total|^2 -- the fraction of the total
+                update direction term i supplies (sums to 1; negative means it
+                pushes against the total)
+      cos[i,j]  cosine between terms (conflict where negative)
+      total     |g_total| before clipping (train.py clips at 1.0)
+    """
+    @jax.jit
+    def stats(params, batch, value_weight, q_weight):
+        _, vjp = jax.vjp(lambda p: loss_components(p, apply_fn, batch), params)
+        one = jnp.float32(1.0)
+        zero = jnp.float32(0.0)
+        g_pol, = vjp((one, zero, zero))
+        g_wdl, = vjp((zero, value_weight * one, zero))
+        g_q, = vjp((zero, zero, value_weight * q_weight * one))
+        gs = (g_pol, g_wdl, g_q)
+        g_tot = jax.tree_util.tree_map(lambda a, b, c: a + b + c, *gs)
+        tot_sq = _tree_dot(g_tot, g_tot)
+        norms = jnp.stack([jnp.sqrt(_tree_dot(g, g)) for g in gs])
+        share = jnp.stack([_tree_dot(g, g_tot) for g in gs]) / jnp.maximum(tot_sq, 1e-20)
+        eps = 1e-20
+        cos = jnp.stack([
+            _tree_dot(g_pol, g_wdl) / jnp.maximum(norms[0] * norms[1], eps),
+            _tree_dot(g_pol, g_q) / jnp.maximum(norms[0] * norms[2], eps),
+            _tree_dot(g_wdl, g_q) / jnp.maximum(norms[1] * norms[2], eps),
+        ])
+        return jnp.sqrt(tot_sq), norms, share, cos
+    return stats
 
 # --- 2. The JIT-Compiled Training Step ---
 # donate_argnums=(0,) lets XLA write the updated params and Adam moments into
@@ -76,7 +124,7 @@ def compute_loss(params, apply_fn, batch):
 # Safe because the caller always rebinds `state` to the return value and never
 # reuses the one it passed in.
 @partial(jax.jit, donate_argnums=(0,))
-def train_step(state, batch):
+def train_step(state, batch, value_weight, q_weight):
     """
     Calculates gradients and updates the weights. @jax.jit makes this lightning fast.
     """
@@ -84,7 +132,9 @@ def train_step(state, batch):
     # has_aux=True tells JAX that compute_loss returns a tuple, and to only differentiate the first item
     grad_fn = jax.value_and_grad(compute_loss, has_aux=True)
 
-    (loss, (p_loss, v_loss, wdl_loss, q_loss)), grads = grad_fn(state.params, state.apply_fn, batch)
+    # The weights are traced scalars, so changing them never recompiles.
+    (loss, (p_loss, v_loss, wdl_loss, q_loss)), grads = grad_fn(
+        state.params, state.apply_fn, batch, value_weight, q_weight)
 
     # Apply gradients using the optimizer to get the new state
     state = state.apply_gradients(grads=grads)
@@ -92,9 +142,15 @@ def train_step(state, batch):
     return state, loss, p_loss, v_loss, wdl_loss, q_loss
 
 # --- 3. The Main Training Engine ---
-def train(checkpoint_manager, visit_temperature=1.0):
+def train(checkpoint_manager, visit_temperature=1.0,
+          value_weight=DEFAULT_VALUE_WEIGHT, q_weight=DEFAULT_Q_WEIGHT,
+          grad_stats_every=100):
     print("Initializing ShatranjNet Training...")
     print(f"Visit temperature: {visit_temperature}")
+    print(f"Loss weights: value_weight={value_weight}, q_weight={q_weight} "
+          f"(total = policy + value_weight * (WDL + q_weight * Q))")
+    vw = jnp.float32(value_weight)
+    qw = jnp.float32(q_weight)
     
     # 1. Standard Initialization
     key = jax.random.PRNGKey(42)
@@ -157,7 +213,8 @@ def train(checkpoint_manager, visit_temperature=1.0):
     print(f"Target Z shape: {test_batch['target_z'].shape}, Sum: {test_batch['target_z'].sum()}")
     
     # Check the true checkpoint loss
-    init_loss, (init_p, init_v, init_wdl, init_q) = compute_loss(state.params, state.apply_fn, test_batch)
+    init_loss, (init_p, init_v, init_wdl, init_q) = compute_loss(
+        state.params, state.apply_fn, test_batch, vw, qw)
     print("\n--- PRE-TRAIN LOSS CHECK ---")
     print(f"True Checkpoint Loss: {init_loss:.4f} [Pol: {init_p:.4f} | Val: {init_v:.4f} (WDL: {init_wdl:.4f}, Q: {init_q:.4f})]")
     print("----------------------------\n")
@@ -169,6 +226,7 @@ def train(checkpoint_manager, visit_temperature=1.0):
         visit_temperature=visit_temperature
     )
     
+    grad_stats = make_grad_stats(state.apply_fn) if grad_stats_every > 0 else None
     batches = 300000
     local_step = 0
     start_time = time.time()
@@ -186,7 +244,8 @@ def train(checkpoint_manager, visit_temperature=1.0):
                 print(f"CRITICAL: NaN found in data at step {local_step}!")
                 break
 
-        state, loss, p_loss, v_loss, wdl_loss, q_loss = train_step(state, batch)
+        state, loss, p_loss, v_loss, wdl_loss, q_loss = train_step(state, batch, vw, qw)
+        # `state` was donated; the stats below must use the *new* params.
 
         local_step += 1
 
@@ -200,6 +259,13 @@ def train(checkpoint_manager, visit_temperature=1.0):
             print(f"Step {local_step:04d} | Total: {loss:.4f} "
                   f"[Pol: {p_loss:.4f} | Val: {v_loss:.4f} (WDL: {wdl_loss:.4f}, Q: {q_loss:.4f})] "
                   f"| Time: {elapsed:.2f}s")
+            if grad_stats is not None and local_step % grad_stats_every == 0:
+                total, norms, share, cos = jax.device_get(
+                    grad_stats(state.params, batch, vw, qw))
+                print(f"  Grad | |g| {total:.3f} (clip 1.0) "
+                      f"| norm pol/wdl/q {norms[0]:.3f}/{norms[1]:.3f}/{norms[2]:.3f} "
+                      f"| share pol/wdl/q {share[0]:.2f}/{share[1]:.2f}/{share[2]:.2f} "
+                      f"| cos pol-wdl {cos[0]:+.2f} pol-q {cos[1]:+.2f} wdl-q {cos[2]:+.2f}")
             start_time = time.time()
 
         if local_step == batches:
@@ -233,10 +299,28 @@ if __name__ == "__main__":
         default=1.0,
         help="Temperature applied to MCTS visit policy targets before training (default: 1.0)"
     )
+    parser.add_argument(
+        "--value-weight", type=float, default=DEFAULT_VALUE_WEIGHT,
+        help=f"Scale of the whole value loss vs policy (default: {DEFAULT_VALUE_WEIGHT})"
+    )
+    parser.add_argument(
+        "--q-weight", type=float, default=DEFAULT_Q_WEIGHT,
+        help=f"Weight of the Q-MSE term relative to WDL cross-entropy (default: {DEFAULT_Q_WEIGHT})"
+    )
+    parser.add_argument(
+        "--grad-stats-every", type=int, default=100,
+        help="Every N steps (at log points) print per-term gradient norms, "
+             "update share and cosines; 0 disables (default: 100)"
+    )
     args = parser.parse_args()
 
     if not math.isfinite(args.visit_temperature) or args.visit_temperature < 0:
         parser.error("--visit-temperature must be finite and non-negative")
+    for name in ("value_weight", "q_weight"):
+        if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
+            parser.error(f"--{name.replace('_', '-')} must be finite and non-negative")
+    if args.grad_stats_every < 0 or (args.grad_stats_every and args.grad_stats_every % 100):
+        parser.error("--grad-stats-every must be 0 or a multiple of 100 (the log interval)")
 
     # Create an absolute path for your checkpoints using the argument
     ckpt_dir = os.path.abspath(args.run_dir)
@@ -249,4 +333,6 @@ if __name__ == "__main__":
         item_names=('state',)
     )
     
-    final_state = train(checkpoint_manager, visit_temperature=args.visit_temperature)
+    final_state = train(checkpoint_manager, visit_temperature=args.visit_temperature,
+                        value_weight=args.value_weight, q_weight=args.q_weight,
+                        grad_stats_every=args.grad_stats_every)
