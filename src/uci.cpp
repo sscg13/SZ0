@@ -307,7 +307,7 @@ int main(int argc, char *argv[]) {
     const char *dg_gumbel_env = std::getenv("SZ0_DATAGEN_GUMBEL");
     bool use_gumbel = (dg_gumbel_env && dg_gumbel_env[0] == '1');
     const char *dg_reuse_env = std::getenv("SZ0_DATAGEN_REUSE");
-    bool use_tree_reuse = (dg_reuse_env && dg_reuse_env[0] == '1');
+    bool use_tree_reuse = (!dg_reuse_env || dg_reuse_env[0] != '0');
 
     std::cout << "Starting Data Generation Engine...\n";
     std::cout << "Using weights file: " << default_weights << "\n";
